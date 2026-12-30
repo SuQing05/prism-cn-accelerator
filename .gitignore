@@ -1,0 +1,15 @@
+/prism-native-12/
+/prism-native-build/
+/build/
+__pycache__/
+*.py[cod]
+*.log
+*.cfg
+*.zip
+*.jar
+*.mrpack
+*.tar.*
+.env*
+accounts.json
+instances/
+native-tests/tmp*/

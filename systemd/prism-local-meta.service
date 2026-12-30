@@ -1,0 +1,14 @@
+[Unit]
+Description=Prism Launcher local metadata (loopback only)
+ConditionPathExists=%h/.local/share/prism-local-meta/current/index.json
+
+[Service]
+ExecStart=/usr/bin/python3 -I -m http.server 18473 --bind 127.0.0.1 --directory %h/.local/share/prism-local-meta/current
+NoNewPrivileges=true
+UMask=0077
+Restart=on-failure
+RestartSec=5
+StandardError=null
+
+[Install]
+WantedBy=default.target

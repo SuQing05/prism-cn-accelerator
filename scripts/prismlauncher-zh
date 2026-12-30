@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Workaround for Prism Launcher 12.0.0: it only applies the cached UI
+# translation after the online translation update succeeds, so the window
+# can stay English for tens of seconds (or the whole session if the
+# update fails). Touching the translations directory makes Prism reload
+# its local mmc_<lang>.qm immediately.
+set -u
+
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/PrismLauncher"
+translations_dir="$data_dir/translations"
+
+# Start the static cache before Prism, but never block startup on the internet.
+if grep -qxF "MetaURLOverride=http://127.0.0.1:18473/" "$data_dir/prismlauncher.cfg"; then
+  if ! systemctl --user start prism-local-meta.service ||
+     ! curl -fsS --noproxy "*" --retry 2 --retry-connrefused --retry-delay 1 --max-time 2 http://127.0.0.1:18473/index.json 2>/dev/null | cmp -s - "$HOME/.local/share/prism-local-meta/current/index.json"; then
+    kdialog --error "本地版本库未启动。请在 KDE 菜单右键 Prism Launcher，选择备用线路或恢复官方下载源。"
+    exit 1
+  fi
+  systemctl --user start --no-block prism-meta-sync.service
+fi
+
+pid=$$
+(
+  for delay in 0.4 1.2 2.5; do
+    sleep "$delay"
+    kill -0 "$pid" || break
+    [ -f "$translations_dir/mmc_zh.qm" ] || continue
+    marker=$(mktemp "$translations_dir/.lang-reload-XXXXXXXX") || continue
+    unlink -- "$marker"
+    [[ $delay == 0.4 ]] || break
+  done
+) >/dev/null 2>&1 &
+
+# Pinned standalone build. PRISM_NO_MCIM disables mirror routing in this build.
+local_prism="$HOME/.local/opt/prism-native-12/bin/prismlauncher"
+if [[ ! -x "$local_prism" ]] || ! "$local_prism" --version >/dev/null 2>&1; then
+  kdialog --error "固定的 Prism 12.0.0 加速版无法运行，请检查系统依赖。未自动切换到系统版。"
+  exit 1
+fi
+exec "$local_prism" "$@"

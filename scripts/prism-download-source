@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+import os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+sources = {
+    "local": "http://127.0.0.1:18473/",
+    "pages": "https://zhcn000000.github.io/prism-meta-bmclapi/v1/",
+    "fastly": "https://fastly.jsdelivr.net/gh/zhcn000000/prism-meta-bmclapi@gh-pages/v1/",
+    "official": "",
+}
+
+def configure(folder, mode):
+    cfg = folder / "prismlauncher.cfg"
+    original = cfg.read_bytes()
+    text = original.decode()
+    values = {"MetaURLOverride": sources[mode],
+              "ResourceURLOverride": "https://bmclapi2.bangbang93.com/assets/" if sources[mode] else ""}
+    if sources[mode] and "RequestTimeout=15\n" in text:
+        values["RequestTimeout"] = "30"
+    for key, value in values.items():
+        text, n = re.subn(r"^" + key + r"=.*$", key + "=" + value, text, flags=re.M)
+        if n != 1:
+            raise ValueError("配置项缺失或重复：" + key)
+    if text.encode() == original:
+        return
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+        f.write(text.encode())
+    tmp = Path(f.name)
+    try:
+        if cfg.read_bytes() != original:
+            raise ValueError("配置刚被改动，请重试。")
+        cache = folder / "meta"
+        if cache.is_dir() and not cache.is_symlink():
+            backup = Path(tempfile.mkdtemp(prefix="meta-before-switch-", dir=folder))
+            cache.rename(backup / "meta")
+        tmp.replace(cfg)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+if __name__ == "__main__":
+    try:
+        if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "prismlauncher"], stdout=subprocess.DEVNULL).returncode != 1:
+            raise ValueError("请先完全退出 Prism Launcher，再选择下载线路。")
+        configure(Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share")/"PrismLauncher", sys.argv[1])
+    except (OSError, ValueError, KeyError, IndexError) as e:
+        subprocess.run(["kdialog", "--error", str(e)])
+        sys.exit(1)
+    os.execl(str(Path(__file__).with_name("prismlauncher-zh")), "prismlauncher-zh")

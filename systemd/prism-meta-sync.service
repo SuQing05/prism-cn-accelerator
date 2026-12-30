@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Prism metadata snapshot on launch if older than one day
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/prism-meta-sync
+TimeoutStartSec=260
+NoNewPrivileges=true
+Nice=15
+UMask=0077

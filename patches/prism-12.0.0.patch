@@ -1,0 +1,602 @@
+diff --git a/launcher/InstanceImportTask.cpp b/launcher/InstanceImportTask.cpp
+index 7df1bb4..a4672a9 100644
+--- a/launcher/InstanceImportTask.cpp
++++ b/launcher/InstanceImportTask.cpp
+@@ -54,6 +54,7 @@
+ #include "tasks/Task.h"
+ 
+ #include "net/ApiRequest.h"
++#include "net/ChecksumValidator.h"
+ 
+ #include <QDirListing>
+ #include <QFileInfo>
+@@ -101,7 +102,17 @@ void InstanceImportTask::downloadFromUrl()
+     m_archivePath = entry->getFullPath();
+ 
+     auto filesNetJob = makeShared<NetJob>(tr("Modpack download"), APPLICATION->network());
+-    filesNetJob->addNetAction(Net::ApiRequest::makeCached(m_sourceUrl, entry));
++    const auto hex = m_extraInfo.take("archiveHash").toLatin1().toLower();
++    const auto algorithm = m_extraInfo.take("archiveAlgo").toLower();
++    const auto digest = QByteArray::fromHex(hex);
++    if (m_trustedSource && digest.toHex() == hex &&
++        ((algorithm == "sha1" && digest.size() == 20) || (algorithm == "sha512" && digest.size() == 64))) {
++        auto request = Net::ApiRequest::makeFile(m_sourceUrl, m_archivePath);
++        request->addValidator(new Net::ChecksumValidator(algorithm == "sha1" ? QCryptographicHash::Sha1 : QCryptographicHash::Sha512, digest));
++        filesNetJob->addNetAction(request);
++    } else {
++        filesNetJob->addNetAction(Net::ApiRequest::makeCached(m_sourceUrl, entry));
++    }
+ 
+     connect(filesNetJob.get(), &NetJob::succeeded, this, &InstanceImportTask::processZipPack);
+     connect(filesNetJob.get(), &NetJob::progress, this, &InstanceImportTask::setProgress);
+diff --git a/launcher/minecraft/AssetsUtils.cpp b/launcher/minecraft/AssetsUtils.cpp
+index 2cd8e3c..cf0e34e 100644
+--- a/launcher/minecraft/AssetsUtils.cpp
++++ b/launcher/minecraft/AssetsUtils.cpp
+@@ -299,7 +299,10 @@ QString AssetObject::getRelPath() const
+ NetJob::Ptr AssetsIndex::getDownloadJob() const
+ {
+     auto job = makeShared<NetJob>(QObject::tr("Assets for %1").arg(id), APPLICATION->network());
+-    for (auto& object : objects.values()) {
++    QSet<QString> scheduled;
++    for (const auto& object : std::as_const(objects)) {
++        if (scheduled.contains(object.hash)) continue;
++        scheduled.insert(object.hash);
+         auto dl = object.getDownloadAction();
+         if (dl) {
+             job->addNetAction(dl);
+diff --git a/launcher/minecraft/update/AssetUpdateTask.cpp b/launcher/minecraft/update/AssetUpdateTask.cpp
+index 726a242..59d3401 100644
+--- a/launcher/minecraft/update/AssetUpdateTask.cpp
++++ b/launcher/minecraft/update/AssetUpdateTask.cpp
+@@ -78,6 +78,8 @@ void AssetUpdateTask::assetIndexFinished()
+         if (resourceURL != BuildConfig.DEFAULT_RESOURCE_BASE) {
+             source = QUrl(resourceURL).host();
+         }
++        if (resourceURL == "https://bmclapi2.bangbang93.com/assets/" && !qEnvironmentVariableIsSet("PRISM_NO_MCIM"))
++            source = "Mojang / BMCLAPI";
+         setStatus(tr("Getting the asset files from %1...").arg(source));
+         downloadJob = job;
+         connect(downloadJob.get(), &NetJob::succeeded, this, &AssetUpdateTask::emitSucceeded);
+diff --git a/launcher/modplatform/flame/FlameInstanceCreationTask.cpp b/launcher/modplatform/flame/FlameInstanceCreationTask.cpp
+index 27eb443..3bdd5d8 100644
+--- a/launcher/modplatform/flame/FlameInstanceCreationTask.cpp
++++ b/launcher/modplatform/flame/FlameInstanceCreationTask.cpp
+@@ -67,6 +67,8 @@
+ #include "minecraft/World.h"
+ #include "minecraft/mod/tasks/LocalResourceParse.h"
+ #include "net/ApiRequest.h"
++#include "net/ChecksumValidator.h"
++#include <QRegularExpression>
+ #include "ui/dialogs/UntrustedModsDialog.h"
+ #include "ui/pages/modplatform/OptionalModDialog.h"
+ 
+@@ -636,11 +638,13 @@ void FlameCreationTask::setupDownloadJob()
+         if (!result.version.downloadUrl.isEmpty()) {
+             qDebug() << "Will download" << result.version.downloadUrl << "to" << *path;
+             auto dl = Net::ApiRequest::makeFile(result.version.downloadUrl, *path);
++            if (result.version.hashType == "sha1" && QRegularExpression("^[a-fA-F0-9]{40}$").match(result.version.hash).hasMatch())
++                dl->addValidator(new Net::ChecksumValidator(QCryptographicHash::Sha1, result.version.hash));
+             m_filesJob->addNetAction(dl);
+         }
+     }
+ 
+-    connect(m_filesJob.get(), &NetJob::finished, this, [this]() {
++    connect(m_filesJob.get(), &NetJob::succeeded, this, [this]() {
+         m_filesJob.reset();
+         validateOtherResources();
+     });
+diff --git a/launcher/modplatform/ftb/FTBPackInstallTask.cpp b/launcher/modplatform/ftb/FTBPackInstallTask.cpp
+index a82d068..38192d5 100644
+--- a/launcher/modplatform/ftb/FTBPackInstallTask.cpp
++++ b/launcher/modplatform/ftb/FTBPackInstallTask.cpp
+@@ -39,6 +39,11 @@
+ #include "FTBPackInstallTask.h"
+ 
+ #include <utility>
++#include <QProcess>
++#include <QTemporaryDir>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QRegularExpression>
+ 
+ #include "FileSystem.h"
+ #include "Json.h"
+@@ -65,6 +70,11 @@ bool PackInstallTask::abort()
+         return false;
+     }
+ 
++    if (auto* proc = findChild<QProcess*>("ftbBulk"); proc && proc->state()!=QProcess::NotRunning) {
++        proc->setProperty("cancelled",true);
++        proc->kill();
++        return InstanceTask::abort();
++    }
+     bool aborted = true;
+ 
+     if (m_net_job) {
+@@ -128,6 +138,7 @@ void PackInstallTask::onManifestDownloadSucceeded(QByteArray* responsePtr)
+     }
+ 
+     m_version = version;
++    setProperty("ftbManifest",response);
+ 
+     resolveMods();
+ }
+@@ -289,7 +300,41 @@ void PackInstallTask::createInstance()
+ 
+ void PackInstallTask::onCreateInstanceSucceeded()
+ {
+-    downloadPack();
++    const QString helper = QCoreApplication::applicationDirPath() + "/ftb-bulk.py";
++    if (m_version.files.size() < 100 || !QFileInfo::exists(helper) || qEnvironmentVariableIsSet("PRISM_NO_MCIM")) {
++        downloadPack();
++        return;
++    }
++    m_bulkCache = std::make_unique<QTemporaryDir>();
++    if (!m_bulkCache->isValid()) { m_bulkCache.reset(); downloadPack(); return; }
++    auto* proc = new QProcess(this);
++    proc->setObjectName("ftbBulk");
++    proc->setWorkingDirectory(m_bulkCache->path());
++    setStatus(QStringLiteral("正在匹配并校验整合包资源…"));
++    setAbortable(true);
++    auto finish = [this,proc]() {
++        if (proc->property("done").toBool()) return;
++        proc->setProperty("done", true);
++        proc->deleteLater();
++        if (!isRunning() || proc->property("cancelled").toBool()) return;
++        downloadPack();
++    };
++    connect(proc, &QProcess::readyReadStandardOutput, this, [this,proc]() {
++        while (proc->canReadLine()) {
++            const auto fields = proc->readLine().trimmed().split(' ');
++            if (fields.size()==2) setProgress(fields.first().toLongLong(), fields.last().toLongLong());
++        }
++    });
++    connect(proc, &QProcess::finished, this, finish);
++    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError e) {
++        if (e==QProcess::FailedToStart) finish();
++    });
++    connect(proc, &QProcess::started, this, [this,proc]() {
++        proc->write(property("ftbManifest").toByteArray());
++        proc->closeWriteChannel();
++    });
++    QTimer::singleShot(240000, proc, [proc]() { if (proc->state()!=QProcess::NotRunning) proc->kill(); });
++    proc->start("/usr/bin/python3", {"-I", helper});
+ }
+ 
+ void PackInstallTask::downloadPack()
+@@ -297,6 +342,17 @@ void PackInstallTask::downloadPack()
+     setStatus(tr("Downloading mods..."));
+     setAbortable(false);
+ 
++    const bool cdnPhase = property("cdnPhase").toBool();
++    const QString bulkDir = m_bulkCache ? m_bulkCache->path() : QString();
++    QHash<QString,QString> digests;
++    if (!bulkDir.isEmpty()) {
++        const auto rows = QJsonDocument::fromJson(property("ftbManifest").toByteArray()).object()["files"].toArray();
++        for (const auto& row:rows) {
++            const auto x=row.toObject();
++            digests.insert(FS::PathCombine(x["path"].toString(), x["name"].toString()), x["hashes"].toObject()["sha256"].toString());
++        }
++    }
++    int reused = 0;
+     auto jobPtr = makeShared<NetJob>(tr("Mod download"), APPLICATION->network());
+     for (const auto& file : m_version.files) {
+         if (file.serverOnly || file.url.isEmpty()) {
+@@ -313,9 +369,28 @@ void PackInstallTask::downloadPack()
+             return;
+         }
+ 
+-        qDebug() << "Will try to download" << file.url << "to" << *path;
+-
+-        const QFileInfo fileInfo(file.name);
++        const QUrl fileUrl(file.url);
++        const auto host = fileUrl.host();
++        const bool cdn = host == "edge.forgecdn.net" || host == "mediafilez.forgecdn.net" || host == "cdn.modrinth.com";
++        if (cdnPhase != cdn) continue;
++        if (!bulkDir.isEmpty()) {
++            const QString digest = digests.value(targetPath);
++            if (digest.size()==64 && file.sha1.size()==40 && !digest.contains(QRegularExpression("[^0-9a-f]"))) {
++                QFile cached(bulkDir + "/" + digest);
++                if (cached.size()==file.size && cached.open(QIODevice::ReadOnly)) {
++                    const auto data = cached.readAll();
++                    if (QCryptographicHash::hash(data,QCryptographicHash::Sha256).toHex()==digest.toLatin1() &&
++                        QCryptographicHash::hash(data,QCryptographicHash::Sha1).toHex()==file.sha1.toLower().toLatin1() &&
++                        FS::ensureFilePathExists(*path)) {
++                        QFile output(*path);
++                        if (output.open(QIODevice::WriteOnly | QIODevice::NewOnly) && output.write(data)==data.size() && output.flush()) {
++                            ++reused;
++                            continue;
++                        }
++                    }
++                }
++            }
++        }
+ 
+         auto dl = Net::Request::makeFile(file.url, *path);
+         if (!file.sha1.isEmpty()) {
+@@ -325,10 +400,25 @@ void PackInstallTask::downloadPack()
+         jobPtr->addNetAction(dl);
+     }
+ 
+-    jobPtr->setMaxConcurrent(1);  // FTB blocks multiple requests at a time
+-    connect(jobPtr.get(), &NetJob::succeeded, this, &PackInstallTask::onModDownloadSucceeded);
++    qInfo() << "[FTB bulk] CDN phase" << cdnPhase << "reused" << reused << "remaining" << jobPtr->size();
++    if (cdnPhase) {
++        m_bulkCache.reset();
++        setProperty("ftbManifest", QVariant());
++    } else {
++        jobPtr->setMaxConcurrent(1); // Respect FTB single-request limits.
++    }
++    connect(jobPtr.get(), &NetJob::succeeded, this, [this,cdnPhase]() {
++        if (!cdnPhase) {
++            setProperty("cdnPhase",true);
++            downloadPack();
++        } else {
++            onModDownloadSucceeded();
++        }
++    });
+     connect(jobPtr.get(), &NetJob::failed, this, &PackInstallTask::onModDownloadFailed);
+-    connect(jobPtr.get(), &NetJob::aborted, this, &PackInstallTask::abort);
++    connect(jobPtr.get(), &NetJob::aborted, this, [this]() {
++        if (isRunning()) emitAborted();
++    });
+     connect(jobPtr.get(), &NetJob::progress, this, &PackInstallTask::setProgress);
+ 
+     m_net_job = jobPtr;
+diff --git a/launcher/modplatform/ftb/FTBPackInstallTask.h b/launcher/modplatform/ftb/FTBPackInstallTask.h
+index eb2d0dd..64b72c3 100644
+--- a/launcher/modplatform/ftb/FTBPackInstallTask.h
++++ b/launcher/modplatform/ftb/FTBPackInstallTask.h
+@@ -46,6 +46,7 @@
+ #include "ui/dialogs/BlockedModsDialog.h"
+ 
+ #include <QWidget>
++#include <QTemporaryDir>
+ #include <memory>
+ 
+ namespace FTB {
+@@ -80,6 +81,7 @@ class PackInstallTask final : public InstanceTask {
+ 
+    private:
+     NetJob::Ptr m_net_job = nullptr;
++    std::unique_ptr<QTemporaryDir> m_bulkCache;
+     shared_qobject_ptr<Flame::FileResolvingTask> m_modIdResolverTask = nullptr;
+ 
+     QList<int> m_fileIds;
+diff --git a/launcher/net/ChecksumValidator.h b/launcher/net/ChecksumValidator.h
+index e9abe44..c41555d 100644
+--- a/launcher/net/ChecksumValidator.h
++++ b/launcher/net/ChecksumValidator.h
+@@ -64,6 +64,7 @@ class ChecksumValidator : public Validator {
+         return {};
+     }
+ 
++    bool hasExpected() const { return !m_expected.isEmpty() && m_expected.size() == QCryptographicHash::hashLength(m_checksum.algorithm()); }
+     auto hash() -> QByteArray { return m_checksum.result(); }
+ 
+     void setExpected(QByteArray expected) { m_expected = std::move(expected); }
+diff --git a/launcher/net/GameRoutes.h b/launcher/net/GameRoutes.h
+new file mode 100644
+index 0000000..cec4338
+--- /dev/null
++++ b/launcher/net/GameRoutes.h
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#pragma once
++#include <QDateTime>
++#include <QNetworkReply>
++#include <QRegularExpression>
++#include <QUrl>
++#include <QVariant>
++#include <algorithm>
++
++namespace Net::GameRoutes {
++// Compare actual transfers, not duplicate probes. Only opt in for checksummed
++// BMCLAPI files. Explicit official/custom URL choices remain untouched.
++struct Stats {
++    qint64 delay[2]{};
++    qint64 until[2]{};
++    qint64 limited[2]{};
++    unsigned issued = 0;
++    int choose(qint64 now) {
++        if (limited[0] > now || limited[1] > now) return limited[0] <= limited[1] ? 0 : 1;
++        if (until[0] > now || until[1] > now) return until[0] <= until[1] ? 0 : 1;
++        const unsigned seq = issued++;
++        if (seq < 4) return seq % 2;
++        const int fast = delay[0] && delay[1] ? (delay[0] <= delay[1] ? 0 : 1) : (delay[1] ? 1 : 0);
++        return seq % 48 == 0 ? 1-fast : fast;
++    }
++};
++inline thread_local QHash<QString, Stats> history;
++
++inline QUrl alternative(const QUrl& url, QString& family) {
++    if (url.scheme() != "https" || url.host() != "bmclapi2.bangbang93.com" || url.port() != -1 ||
++        !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment()) return {};
++    const auto p = url.path();
++    static const QRegularExpression asset("^/assets/[0-9a-f]{2}/[0-9a-f]{40}$");
++    static const QRegularExpression lib("^/maven/[A-Za-z0-9_.+/-]+[.]jar$");
++    QUrl dest(url);
++    if (asset.match(p).hasMatch() && p.mid(8,2) == p.mid(11,2)) {
++        family = "assets";
++        dest.setHost("resources.download.minecraft.net");
++        dest.setPath(p.mid(7));
++    } else if (lib.match(p).hasMatch() && !p.contains("..")) {
++        auto path = p.mid(6);
++        QString host = "libraries.minecraft.net";
++        if (path.startsWith("/net/neoforged/") || path.startsWith("/cpw/mods/")) {
++            host = "maven.neoforged.net";
++            path.prepend("/releases");
++        } else if (path.startsWith("/net/minecraftforge/")) host = "maven.minecraftforge.net";
++        else if (path.startsWith("/net/fabricmc/")) host = "maven.fabricmc.net";
++        family = host;
++        dest.setHost(host);
++        dest.setPath(path);
++    } else return {};
++    return dest;
++}
++
++inline void prepare(QObject* task, QUrl& url) {
++    if (!task->property("gameVerified").toBool() || task->property("gameRoute").isValid() ||
++        qEnvironmentVariableIsSet("PRISM_NO_MCIM")) return;
++    QString family;
++    const auto official = alternative(url, family);
++    if (official.isEmpty()) return;
++    auto& stats = history[family];
++    const int side = stats.choose(QDateTime::currentMSecsSinceEpoch());
++    task->setProperty("gameInitial", url);
++    task->setProperty("gameRoute", family);
++    task->setProperty("gameSide", side);
++    task->setProperty("gameBackup", side ? official : url);
++    if (!side) url = official;
++}
++
++inline void record(QObject* task, QNetworkReply* reply, bool success) {
++    const auto family = task->property("gameRoute").toString();
++    if (family.isEmpty()) return;
++    auto& stats = history[family];
++    const auto now = QDateTime::currentMSecsSinceEpoch();
++    const int side = task->property("gameSide").toInt();
++    if (success) {
++        auto& avg = stats.delay[side];
++        const auto elapsed = std::clamp<qint64>(now - task->property("gameStart").toLongLong(), 1, 10000);
++        avg = avg ? (avg*7 + elapsed)/8 : elapsed;
++        return;
++    }
++    const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++    if (status == 404) return; // Missing library, not an outage.
++    const auto seconds = status == 429 ? std::max(90, reply->rawHeader("Retry-After").toInt()) : 30;
++    stats.until[side] = std::max(stats.until[side], now + qint64(seconds)*1000);
++    if (status == 429) stats.limited[side] = stats.until[side];
++}
++
++inline bool failover(QObject* task, QUrl& url, QNetworkReply* reply) {
++    const auto family = task->property("gameRoute").toString();
++    if (family.isEmpty()) return false;
++    record(task, reply, false);
++    const auto backup = task->property("gameBackup").toUrl();
++    if (backup.isEmpty()) return false;
++    const int next = 1-task->property("gameSide").toInt();
++    if (history[family].limited[next] > QDateTime::currentMSecsSinceEpoch()) return false;
++    task->setProperty("gameBackup", QVariant());
++    task->setProperty("gameSide", next);
++    url = backup;
++    qInfo() << "[GameRoutes] Retry verified file via" << url.host();
++    return true;
++}
++} // namespace Net::GameRoutes
+diff --git a/launcher/net/Request.cpp b/launcher/net/Request.cpp
+index 6485100..e33351c 100644
+--- a/launcher/net/Request.cpp
++++ b/launcher/net/Request.cpp
+@@ -38,6 +38,7 @@
+  */
+ 
+ #include "Request.h"
++#include "GameRoutes.h"
+ 
+ #include <QDateTime>
+ #include <QFileInfo>
+@@ -115,11 +116,63 @@ Request::Request(const Spec& spec) : m_options(spec.options), m_url(spec.url), m
+ 
+ void Request::addValidator(Validator* v)
+ {
++#ifdef LAUNCHER_APPLICATION
++    const auto* checksum = dynamic_cast<ChecksumValidator*>(v);
++    if (checksum && checksum->hasExpected() && dynamic_cast<FileSink*>(m_sink.get()))
++        setProperty("gameVerified", true);
++    if (checksum && checksum->hasExpected() && property("directFile").toBool())
++        setProperty("mcimEligible", true);
++#endif
+     m_sink->addValidator(v);
+ }
+ 
++// Only public, checksummed files may use the mirror. Never proxy API calls.
++static thread_local qint64 mirrorBackoff = 0;
++static bool retryOrigin(Request* task, QUrl& url)
++{
++    const auto original = task->property("mcimOrigin").toUrl();
++    if (original.isEmpty()) return false;
++    url = original;
++    task->setProperty("mcimOrigin", QVariant());
++    mirrorBackoff = QDateTime::currentMSecsSinceEpoch() + 60000;
++    qInfo() << "[MCIM] Falling back to" << url.host();
++    return true;
++}
++
+ void Request::executeTask()
+ {
++    if (property("gameRoute").isValid() && m_reply && m_reply->isFinished()) {
++        // NetJob restarted a failed task. Re-evaluate the current source health.
++        m_url = property("gameInitial").toUrl();
++        setProperty("gameRoute", QVariant());
++        m_reply.release()->deleteLater();
++    }
++    if (m_httpMethod == HttpMethod::Get) GameRoutes::prepare(this, m_url);
++    if (property("gameRoute").isValid()) {
++        auto& stats = GameRoutes::history[property("gameRoute").toString()];
++        const auto now = QDateTime::currentMSecsSinceEpoch();
++        const auto wait = std::min(stats.limited[0], stats.limited[1]) - now;
++        if (wait > 0) {
++            m_url = property("gameInitial").toUrl();
++            setProperty("gameRoute", QVariant());
++            m_retryTimer.setSingleShot(true);
++            m_retryTimer.setTimerType(Qt::PreciseTimer);
++            m_retryTimer.start(static_cast<int>(std::min<qint64>(wait, 90000)));
++            return;
++        }
++    }
++    if (property("mcimEligible").toBool() && !property("mcimTried").toBool() && m_httpMethod == HttpMethod::Get &&
++        m_url.scheme() == "https" && m_url.port() == -1 && m_url.userInfo().isEmpty() && !m_url.hasQuery() &&
++        QDateTime::currentMSecsSinceEpoch() >= mirrorBackoff && !qEnvironmentVariableIsSet("PRISM_NO_MCIM")) {
++        const auto h = m_url.host();
++        if (((h == "edge.forgecdn.net" || h == "mediafilez.forgecdn.net" || h == "media.forgecdn.net") && m_url.path().startsWith("/files/")) ||
++            (h == "cdn.modrinth.com" && m_url.path().startsWith("/data/"))) {
++            setProperty("mcimOrigin", m_url);
++            setProperty("mcimTried", true);
++            m_url.setHost("mod.mcimirror.top");
++            qInfo() << "[MCIM] Verified file route:" << h;
++        }
++    }
+     setStatus(tr("Requesting %1").arg(StringUtils::truncateUrlHumanFriendly(m_url, 80)));
+ 
+     if (m_network == nullptr) {
+@@ -159,8 +212,8 @@ void Request::executeTask()
+     auto userAgent = BuildConfig.USER_AGENT;
+ #endif
+     request.setHeader(QNetworkRequest::UserAgentHeader, userAgent.toUtf8());
+-    for (auto& headerProxy : m_headerProxies) {
+-        headerProxy->writeHeaders(request);
++    if (!property("mcimOrigin").isValid() && !property("gameRoute").isValid()) {
++        for (auto& headerProxy : m_headerProxies) headerProxy->writeHeaders(request);
+     }
+ 
+ #ifdef LAUNCHER_APPLICATION
+@@ -169,6 +222,20 @@ void Request::executeTask()
+     request.setTransferTimeout();
+ #endif
+ 
++    if (property("gameRoute").isValid()) {
++        setProperty("gameStart", QDateTime::currentMSecsSinceEpoch());
++        if (property("gameBackup").isValid()) request.setTransferTimeout(8000);
++        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
++        request.setMaximumRedirectsAllowed(10);
++        request.setRawHeader("If-Modified-Since", QByteArray());
++        request.setRawHeader("If-None-Match", QByteArray());
++    } else if (property("mcimOrigin").isValid()) {
++        request.setTransferTimeout(8000);
++        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
++        request.setMaximumRedirectsAllowed(10);
++    } else if (property("mcimTried").toBool()) {
++        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++    }
+     m_lastProgressTime = std::chrono::steady_clock::now();
+     m_lastProgressBytes = 0;
+ 
+@@ -218,6 +285,10 @@ void Request::onProgress(qint64 bytesReceived, qint64 bytesTotal)
+ 
+ void Request::downloadError(QNetworkReply::NetworkError error)
+ {
++    if (property("mcimOrigin").isValid() || property("gameRoute").isValid()) {
++        if (m_state != State::AbortedByUser) m_state = State::Failed;
++        return;
++    }
+     if (error == QNetworkReply::OperationCanceledError) {
+         qCCritical(m_logCat) << getUid().toString() << "Aborted" << m_url.toString();
+         m_state = State::Failed;
+@@ -322,6 +393,14 @@ auto Request::handleRedirect() -> bool
+         qCDebug(m_logCat) << getUid().toString() << "Location header:" << redirect;
+     }
+ 
++    if (property("mcimTried").toBool()) {
++        redirect = m_reply->url().resolved(redirect);
++        if (redirect.scheme() != "https") {
++            m_sink->abort();
++            emitFailed(tr("Unsafe redirect"));
++            return true;
++        }
++    }
+     m_url = QUrl(redirect.toString());
+     qCDebug(m_logCat) << getUid().toString() << "Following redirect to" << m_url.toString();
+     if (++m_redirectCount > 10) {
+@@ -361,7 +440,10 @@ void Request::downloadFinished()
+     }
+ 
+     // handle HTTP redirection first
+-    if (handleRedirect()) {
++    const bool mirror = property("mcimOrigin").isValid() || property("gameRoute").isValid();
++    if (mirror && m_state != State::AbortedByUser && (replyStatusCode() != 200 || m_reply->error() != QNetworkReply::NoError))
++        m_state = State::Failed;
++    if (!mirror && m_state == State::Running && handleRedirect()) {
+         qCDebug(m_logCat) << getUid().toString() << "Request redirected:" << m_url.toString();
+         return;
+     }
+@@ -378,6 +460,14 @@ void Request::downloadFinished()
+     if (m_state == State::Failed) {
+         qCDebug(m_logCat) << getUid().toString() << "Request failed in previous step:" << m_url.toString();
+         m_sink->abort();
++        if (GameRoutes::failover(this, m_url, m_reply.get()) || retryOrigin(this, m_url)) {
++            m_state = State::Running;
++            m_redirectCount = 0;
++            m_errorResponse.clear();
++            m_reply.release()->deleteLater();
++            executeTask();
++            return;
++        }
+         m_failReason = m_reply->errorString();
+         emit failed(m_reply->errorString());
+         emit finished();
+@@ -409,10 +499,19 @@ void Request::downloadFinished()
+     if (!result) {
+         qCDebug(m_logCat) << getUid().toString() << "Request failed to finalize:" << m_url.toString();
+         m_sink->abort();
++        if (GameRoutes::failover(this, m_url, m_reply.get()) || retryOrigin(this, m_url)) {
++            m_state = State::Running;
++            m_redirectCount = 0;
++            m_errorResponse.clear();
++            m_reply.release()->deleteLater();
++            executeTask();
++            return;
++        }
+         emitFailed(result.error());
+         return;
+     }
+ 
++    GameRoutes::record(this, m_reply.get(), true);
+     qCDebug(m_logCat) << getUid().toString() << "Request succeeded:" << m_url.toString();
+     emitSucceeded();
+ }
+@@ -571,6 +670,7 @@ auto Request::makeFile(const QUrl& url, const QString& path, Options options) ->
+ {
+     auto dl = Ptr(new Request(url, options, QString("FILE:") + url.toString()));
+     dl->m_sink = std::make_unique<FileSink>(path);
++    dl->setProperty("directFile", true);
+ 
+     return dl;
+ }
+diff --git a/launcher/ui/pages/modplatform/flame/FlamePage.cpp b/launcher/ui/pages/modplatform/flame/FlamePage.cpp
+index d3f0de3..349e4ae 100644
+--- a/launcher/ui/pages/modplatform/flame/FlamePage.cpp
++++ b/launcher/ui/pages/modplatform/flame/FlamePage.cpp
+@@ -247,6 +247,8 @@ void FlamePage::suggestCurrent()
+     QMap<QString, QString> extraInfo;
+     extraInfo.insert("pack_id", m_current->addonId.toString());
+     extraInfo.insert("pack_version_id", version.fileId.toString());
++    extraInfo.insert("archiveHash", version.hash);
++    extraInfo.insert("archiveAlgo", version.hashType);
+ 
+     m_dialog->setSuggestedPack(m_current->name, new InstanceImportTask(version.downloadUrl, true, this, std::move(extraInfo)));
+     QString editedLogoName = "curseforge_" + m_current->logoName;
+diff --git a/launcher/ui/pages/modplatform/modrinth/ModrinthPage.cpp b/launcher/ui/pages/modplatform/modrinth/ModrinthPage.cpp
+index 524d98a..9dcd14b 100644
+--- a/launcher/ui/pages/modplatform/modrinth/ModrinthPage.cpp
++++ b/launcher/ui/pages/modplatform/modrinth/ModrinthPage.cpp
+@@ -316,6 +316,8 @@ void ModrinthPage::suggestCurrent()
+             QMap<QString, QString> extraInfo;
+             extraInfo.insert("pack_id", m_current->addonId.toString());
+             extraInfo.insert("pack_version_id", ver.fileId.toString());
++            extraInfo.insert("archiveHash", ver.hash);
++            extraInfo.insert("archiveAlgo", ver.hashType);
+ 
+             m_dialog->setSuggestedPack(m_current->name, ver.version,
+                                        new InstanceImportTask(ver.downloadUrl, true, this, std::move(extraInfo)));

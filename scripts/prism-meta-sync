@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Build Prism static metadata from the official archive. No upstream code is run.
+Mapping reference: github.com/SheepYhangCN/prism-meta-bmclapi (Worker).
+"""
+import hashlib, json, os, re, subprocess, sys, tarfile, tempfile, time
+from pathlib import Path
+
+root = Path.home()/".local/share/prism-local-meta"
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+current = root/"current"
+source = "https://codeload.github.com/PrismLauncher/meta-launcher/tar.gz/"
+mirror = b"https://bmclapi2.bangbang93.com/"
+mapping = {b"piston-data.mojang.com/": b"", b"piston-meta.mojang.com/": b"",
+           b"launcher.mojang.com/": b"", b"launchermeta.mojang.com/": b"",
+           b"libraries.minecraft.net/": b"maven/", b"maven.fabricmc.net/": b"maven/",
+           b"maven.minecraftforge.net/": b"maven/", b"maven.neoforged.net/releases/": b"maven/"}
+
+def curl(url, dest, timeout):
+    subprocess.run(["curl", "-fsSL", "--proto", "=https", "--connect-timeout", "10",
+                    "--max-time", str(timeout), "-o", str(dest), url], check=True)
+
+def build(archive, stage, expected):
+    with tarfile.open(archive, "r:gz") as tar:
+        rev = tar.pax_headers["comment"]
+        if not re.fullmatch("[a-f0-9]{40}", rev) or expected and rev != expected:
+            raise ValueError("Unexpected archive revision")
+        files = {m.name.split("/",1)[1]: tar.extractfile(m).read() for m in tar
+                 if m.isfile() and m.name.endswith(".json") and "/" in m.name}
+    def publish(path, raw):
+        if len(path.split("/")) > 2 or any(x in ("", ".", "..") for x in path.split("/")):
+            raise ValueError(path)
+        dest = stage/path
+        dest.parent.mkdir(exist_ok=True)
+        dest.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+    def checked(item, path):
+        raw = files[path]
+        if hashlib.sha256(raw).hexdigest() != item["sha256"]:
+            raise ValueError("Upstream checksum mismatch: " + path)
+        return raw
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+    index = json.loads(files["index.json"])
+    if not {"net.minecraft","net.minecraftforge","net.fabricmc.fabric-loader"} <= {e["uid"] for e in index["packages"]}:
+        raise ValueError("Incomplete index")
+    count = 0
+    for package in index["packages"]:
+        uid = package["uid"]
+        path = uid+"/index.json"
+        info = json.loads(checked(package, path))
+        for item in info["versions"]:
+            name = uid+"/"+item["version"]+".json"
+            raw = checked(item, name)
+            # Do not redirect Java manifests: preserve their exact upstream checksums.
+            if not uid.endswith(".java"):
+                for host, prefix in mapping.items():
+                    raw = raw.replace(b"https://"+host, mirror+prefix)
+            item["sha256"] = publish(name, raw)
+            count += 1
+        package["sha256"] = publish(path, encode(info))
+    publish("index.json", encode(index))
+    print(rev, count, "versions")
+    return rev
+
+def main():
+    old = current.resolve() if current.is_symlink() else None
+    local = len(sys.argv) == 2
+    if not local and old and time.time()-current.stat().st_mtime < 86400:
+        return
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        tmp = Path(tmp)
+        expected = None
+        if local:
+            archive = Path(sys.argv[1])
+        else:
+            curl("https://api.github.com/repos/PrismLauncher/meta-launcher/commits/master", tmp/"head", 20)
+            expected = json.loads((tmp/"head").read_bytes())["sha"]
+            if not re.fullmatch("[a-f0-9]{40}", expected): raise ValueError("Invalid revision")
+            if old and old.name == expected:
+                os.utime(old, None)
+                return
+            archive = tmp/"meta.tgz"
+            curl(source+expected, archive, 180)
+        stage = tmp/"stage"
+        stage.mkdir()
+        rev = build(archive, stage, expected)
+        if old and old.name == rev: return
+        stage.rename(root/rev)
+        (tmp/"next").symlink_to(root/rev)
+        (tmp/"next").replace(current)
+        # Keep the previous verified snapshot for rollback.
+        for path in root.iterdir():
+            if path not in (old, root/rev) and re.fullmatch("[0-9a-f]{40}", path.name) and not path.is_symlink():
+                import shutil
+                if path.resolve().parent == root.resolve() and (path/"index.json").is_file():
+                    shutil.rmtree(path)
+
+if __name__ == "__main__":
+    main()
